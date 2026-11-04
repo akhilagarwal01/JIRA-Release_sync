@@ -34,7 +34,7 @@ if [[ -n "${GOOGLE_SHEETS_TAB_NAME:-}" ]]; then
   export GOOGLE_SHEETS_TAB_NAME
   echo "Sheet tab (from Jenkins): ${GOOGLE_SHEETS_TAB_NAME}"
 else
-  echo "Sheet tab: auto bimonthly (GOOGLE_SHEETS_TAB_NAME not set)"
+  echo "Sheet tab: auto (bimonthly till Dec 26, quarterly from Jan 27; GOOGLE_SHEETS_TAB_NAME not set)"
 fi
 
 cp "$SECRETS_DIR/client-secret.json" "$WORKSPACE/client-secret.json"

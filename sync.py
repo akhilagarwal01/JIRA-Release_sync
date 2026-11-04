@@ -3,11 +3,11 @@
 Fetch JIRA issues via JQL and append rows to a Google Sheet.
 
 Columns: S.No., Release date, DevopsId, Summary, status, Linked tasks,
-Developer name, Duplicate. Rows are sorted by release date (oldest first); S.No.
+Developer name, Remarks. Rows are sorted by release date (oldest first); S.No.
 continues from the highest number already in the sheet. Header row is bold; data
 rows are normal weight.
 Duplicate tickets get one row (first release date); later release dates are listed
-in the Duplicate column. JQL issues are deduped by key once.
+in the "Remarks" column. JQL issues are deduped by key once.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ SHEET_HEADERS = [
     "status",
     "Linked tasks",
     "Developer name",
-    "Duplicate",
+    "Remarks",
 ]
 
 SHEET_COLUMN_COUNT = len(SHEET_HEADERS)
@@ -137,6 +137,26 @@ def bimonthly_sheet_tab_name(when: datetime | None = None) -> str:
     return f"{start_abbr}-{end_abbr} {when.year % 100:02d}"
 
 
+def quarterly_sheet_tab_name(when: datetime | None = None) -> str:
+    """
+    Quarter tab label from the run date, e.g. Jan-Mar 27, Apr-Jun 27.
+    Quarters: Jan-Mar, Apr-Jun, Jul-Sep, Oct-Dec.
+    """
+    when = when or datetime.now()
+    start_month = ((when.month - 1) // 3) * 3 + 1
+    start_abbr = datetime(when.year, start_month, 1).strftime("%b")
+    end_abbr = datetime(when.year, start_month + 2, 1).strftime("%b")
+    return f"{start_abbr}-{end_abbr} {when.year % 100:02d}"
+
+
+def auto_sheet_tab_name(when: datetime | None = None) -> str:
+    """Bimonthly tabs through Dec 2026; quarterly tabs from Jan 2027."""
+    when = when or datetime.now()
+    if when.year >= 2027:
+        return quarterly_sheet_tab_name(when)
+    return bimonthly_sheet_tab_name(when)
+
+
 def resolve_sheet_tab_name(
     *,
     cli_tab: str = "",
@@ -153,7 +173,7 @@ def resolve_sheet_tab_name(
         return env_tab_from_job.strip(), "jenkins"
     if env_tab_from_dotenv.strip():
         return env_tab_from_dotenv.strip(), "env"
-    return bimonthly_sheet_tab_name(), "auto"
+    return auto_sheet_tab_name(), "auto"
 
 
 def ensure_sheet_tab_exists(service: Any, spreadsheet_id: str, tab_title: str) -> bool:
@@ -573,6 +593,87 @@ def skip_automation_only_in_updated_window(
     return not has_saathi
 
 
+def jira_get_issue_changelog(
+    base_url: str,
+    email: str,
+    api_token: str,
+    issue_key: str,
+    max_results: int = 100,
+) -> list[dict[str, Any]]:
+    """Full changelog (history entries) for an issue (paginated)."""
+    base = base_url.rstrip("/")
+    url = f"{base}/rest/api/3/issue/{issue_key}/changelog"
+    auth = (email, api_token)
+    out: list[dict[str, Any]] = []
+    start_at = 0
+    while True:
+        resp = requests.get(
+            url,
+            auth=auth,
+            headers={"Accept": "application/json"},
+            params={"startAt": start_at, "maxResults": max_results},
+            timeout=60,
+        )
+        if not resp.ok:
+            print(
+                f"JIRA changelog error {resp.status_code} for {issue_key}: {resp.text}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        data = resp.json()
+        batch = data.get("values") or []
+        out.extend(batch)
+        total = int(data.get("total") or len(out))
+        start_at += len(batch)
+        if data.get("isLast") or start_at >= total or not batch:
+            break
+    return out
+
+
+def hotfix_release_approved_at(
+    changelog: list[dict[str, Any]],
+    lookback_start: datetime,
+    open_status: str,
+    hotfix_status: str,
+    approved_status: str,
+) -> str | None:
+    """
+    If the status flow was Open -> Hotfix -> Release Approved (in that order) and the
+    Hotfix -> Release Approved transition happened inside the lookback window,
+    return that transition's ISO timestamp; otherwise None.
+    """
+    want_open = open_status.strip().lower()
+    want_hotfix = hotfix_status.strip().lower()
+    want_approved = approved_status.strip().lower()
+
+    transitions: list[tuple[datetime, str, str, str]] = []
+    for entry in changelog:
+        created = parse_comment_created({"created": entry.get("created") or ""})
+        if created is None:
+            continue
+        for item in entry.get("items") or []:
+            if (item.get("field") or "").lower() != "status":
+                continue
+            transitions.append(
+                (
+                    created,
+                    (item.get("fromString") or "").strip().lower(),
+                    (item.get("toString") or "").strip().lower(),
+                    entry.get("created") or "",
+                )
+            )
+    transitions.sort(key=lambda t: t[0])
+
+    seen_open_to_hotfix = False
+    for created, frm, to, raw in transitions:
+        if frm == want_open and to == want_hotfix:
+            seen_open_to_hotfix = True
+        elif seen_open_to_hotfix and frm == want_hotfix and to == want_approved:
+            if created >= lookback_start:
+                return raw
+    return None
+
+
 def linked_issue_project_prefix(issue_key: str) -> str:
     """Project key from issue key (e.g. CORE from CORE-123)."""
     key = (issue_key or "").strip().upper()
@@ -653,10 +754,10 @@ def duplicate_column_value(release_days_oldest_first: list[str]) -> str:
     """One row per ticket; list later release dates in the Duplicate cell."""
     if len(release_days_oldest_first) <= 1:
         return ""
-    lines = ["Yes"]
-    for day in release_days_oldest_first[1:]:
-        lines.append(f"Ticket reused for release on - {day}")
-    return "\n".join(lines)
+    return "\n".join(
+        f"Ticket reused for release on - {day}"
+        for day in release_days_oldest_first[1:]
+    )
 
 
 def issue_to_rows(
@@ -665,6 +766,7 @@ def issue_to_rows(
     release_comment_author: str,
     release_comment_prefix: str,
     linked_task_type: str,
+    hotfix_release_at: str | None = None,
 ) -> list[list[str]]:
     fields = issue.get("fields") or {}
     status = (fields.get("status") or {}).get("name") or ""
@@ -692,10 +794,14 @@ def issue_to_rows(
             duplicate_mark,
         ]
 
-    if not release_days:
-        return [make_row(fields.get("updated") or "", "")]
+    remarks = duplicate_column_value(release_days)
+    if hotfix_release_at:
+        remarks = f"{remarks}\nhotfix release" if remarks else "hotfix release"
 
-    return [make_row(release_days[0], duplicate_column_value(release_days))]
+    if not release_days:
+        return [make_row(hotfix_release_at or fields.get("updated") or "", remarks)]
+
+    return [make_row(release_days[0], remarks)]
 
 
 def dedupe_issues_by_key(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -895,7 +1001,7 @@ def main() -> None:
     sheet_range = resolve_sheet_range(sheet_tab_name)
     if sheet_tab_name:
         if sheet_tab_source == "auto":
-            print(f"Sheet tab (auto bimonthly): {sheet_tab_name}")
+            print(f"Sheet tab (auto): {sheet_tab_name}")
         else:
             print(f"Sheet tab: {sheet_tab_name}")
 
@@ -951,21 +1057,26 @@ def main() -> None:
     rows: list[list[str]] = []
     skipped_by_filter = 0
     skipped_stale_deployed = 0
+    hotfix_open = os.environ.get("JIRA_HOTFIX_OPEN_STATUS", "").strip() or "Open"
+    hotfix_status = os.environ.get("JIRA_HOTFIX_STATUS", "").strip() or "Hotfix"
+    hotfix_approved = (
+        os.environ.get("JIRA_HOTFIX_APPROVED_STATUS", "").strip() or "Release Approved"
+    )
+    hotfix_included = 0
+
     for issue in issues:
         key = (issue.get("key") or "").strip()
+        comments = jira_get_issue_comments(base_url, email, token, key) if key else []
+
+        skip_reason = ""
         if not release_issue_passes_creator_link_filter(
             issue,
             filter_creators,
             filter_projects,
         ):
-            print(
-                f"Skipped {key}: creator requires linked project "
-                f"matching {', '.join(filter_projects)}",
-            )
-            skipped_by_filter += 1
-            continue
-        comments = jira_get_issue_comments(base_url, email, token, key) if key else []
-        if skip_automation_only_in_updated_window(
+            skip_reason = f"creator requires linked project matching {', '.join(filter_projects)}"
+            skip_kind = "filter"
+        elif skip_automation_only_in_updated_window(
             comments,
             comment_lookback_start,
             release_author,
@@ -973,12 +1084,36 @@ def main() -> None:
             automation_author,
             automation_prefix,
         ):
-            print(
-                f"Skipped {key}: updated window has Automation Deployed comment only "
-                "(no Saathi release comment in same window)",
+            skip_reason = (
+                "updated window has Automation Deployed comment only "
+                "(no Saathi release comment in same window)"
             )
-            skipped_stale_deployed += 1
-            continue
+            skip_kind = "stale"
+
+        hotfix_at: str | None = None
+        if skip_reason:
+            changelog = jira_get_issue_changelog(base_url, email, token, key)
+            hotfix_at = hotfix_release_approved_at(
+                changelog,
+                comment_lookback_start,
+                hotfix_open,
+                hotfix_status,
+                hotfix_approved,
+            )
+            if not hotfix_at:
+                print(f"Skipped {key}: {skip_reason}")
+                if skip_kind == "filter":
+                    skipped_by_filter += 1
+                else:
+                    skipped_stale_deployed += 1
+                continue
+            print(
+                f"Included {key} as hotfix release "
+                f"({hotfix_open} -> {hotfix_status} -> {hotfix_approved}); "
+                f"would otherwise skip: {skip_reason}",
+            )
+            hotfix_included += 1
+
         rows.extend(
             issue_to_rows(
                 issue,
@@ -986,9 +1121,12 @@ def main() -> None:
                 release_author,
                 release_prefix,
                 linked_task_type,
+                hotfix_release_at=hotfix_at,
             ),
         )
 
+    if hotfix_included:
+        print(f"Included {hotfix_included} hotfix release ticket(s).")
     if skipped_by_filter:
         print(f"Skipped {skipped_by_filter} release ticket(s) (creator linked-project filter).")
     if skipped_stale_deployed:
