@@ -632,15 +632,16 @@ def jira_get_issue_changelog(
 
 def hotfix_release_approved_at(
     changelog: list[dict[str, Any]],
-    lookback_start: datetime,
+    lookback_start: datetime | None,
     open_status: str,
     hotfix_status: str,
     approved_status: str,
 ) -> str | None:
     """
     If the status flow was Open -> Hotfix -> Release Approved (in that order) and the
-    Hotfix -> Release Approved transition happened inside the lookback window,
-    return that transition's ISO timestamp; otherwise None.
+    Hotfix -> Release Approved transition happened inside the lookback window
+    (any time when lookback_start is None), return that transition's ISO timestamp;
+    otherwise None.
     """
     want_open = open_status.strip().lower()
     want_hotfix = hotfix_status.strip().lower()
@@ -669,7 +670,7 @@ def hotfix_release_approved_at(
         if frm == want_open and to == want_hotfix:
             seen_open_to_hotfix = True
         elif seen_open_to_hotfix and frm == want_hotfix and to == want_approved:
-            if created >= lookback_start:
+            if lookback_start is None or created >= lookback_start:
                 return raw
     return None
 
@@ -1090,17 +1091,16 @@ def main() -> None:
             )
             skip_kind = "stale"
 
-        hotfix_at: str | None = None
+        changelog = jira_get_issue_changelog(base_url, email, token, key) if key else []
+        hotfix_args = (hotfix_open, hotfix_status, hotfix_approved)
+        hotfix_in_window = hotfix_release_approved_at(
+            changelog, comment_lookback_start, *hotfix_args
+        )
+        # Remark applies to every ticket with the flow, whenever it happened.
+        hotfix_at = hotfix_in_window or hotfix_release_approved_at(changelog, None, *hotfix_args)
+
         if skip_reason:
-            changelog = jira_get_issue_changelog(base_url, email, token, key)
-            hotfix_at = hotfix_release_approved_at(
-                changelog,
-                comment_lookback_start,
-                hotfix_open,
-                hotfix_status,
-                hotfix_approved,
-            )
-            if not hotfix_at:
+            if not hotfix_in_window:
                 print(f"Skipped {key}: {skip_reason}")
                 if skip_kind == "filter":
                     skipped_by_filter += 1
