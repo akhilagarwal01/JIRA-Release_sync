@@ -27,6 +27,16 @@ JENKINS_URL="${JENKINS_URL:-http://localhost:8080}"
 
 cd "$WORKSPACE"
 
+# Post a Slack alert if anything below fails (skipped for dry runs).
+export JOB_START_EPOCH="$(date +%s)"
+notify_failure_on_exit() {
+  local rc=$?
+  if [[ $rc -ne 0 && "${DRY_RUN:-false}" != "true" ]]; then
+    bash "$WORKSPACE/scripts/post_slack_daily_log_summary.sh" failure || true
+  fi
+}
+trap notify_failure_on_exit EXIT
+
 if [[ ! -f "$SECRETS_DIR/.env" ]]; then
   echo "Missing $SECRETS_DIR/.env — see JENKINS.md (Daily task log section)" >&2
   exit 1
